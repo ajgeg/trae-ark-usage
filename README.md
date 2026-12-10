@@ -9,25 +9,50 @@
 - **按真实账号去重**：通过 `arkcli auth whoami` 返回的 `account_id` 聚合，同一身份的多份登录目录只显示一个条目，避免“两个一样的账号”
 - **状态栏额度**：多账号各显示一个条目，含账号名与当前窗口已用百分比，悬停查看 5 小时 / 本周 / 本月三个窗口的已用、剩余与重置时间
 - **阈值配色**：已用 ≥ 60% 变黄、≥ 90% 变红
-- **兼容 DSH 账号**：自动识别 DSH（Deep Shell Helper）已登录的账号并只读展示，插件自身登录的账号可在面板内退出
+- **兼容 DeepSeek Harness 账号**：自动识别 DeepSeek Harness（简称 DSH）已登录的方舟账号并只读展示，插件自身登录的账号可在面板内退出
 - **零密钥存储**：插件本身不读取、不保存任何 AccessKey / Secret / Token，所有凭据由 arkcli 管理，插件只负责进程编排
+
+## 安装方式
+
+本扩展未上架官方扩展市场，请通过 VSIX 安装。
+
+### 1. 获取 VSIX
+
+从 [GitHub Releases](https://github.com/ajgeg/trae-ark-usage/releases) 下载最新版本的 `trae-ark-usage-<版本>.vsix`；也可按文末“本地构建”自行打包。
+
+### 2. 在 Trae 中安装
+
+1. 打开扩展面板：左侧活动栏点击扩展图标，或按 `Ctrl+Shift+X`
+2. 点击扩展面板右上角的 `…`（更多操作）
+3. 选择 **从 VSIX 安装… / Install from VSIX…**
+4. 选中下载的 `.vsix` 文件，确认后执行一次 **重载窗口 / Reload Window**（`Ctrl+Shift+P` 输入 Reload Window）
+
+### 3. 在 VS Code 中安装
+
+步骤与 Trae 一致：扩展面板（`Ctrl+Shift+X`）→ 右上角 `…` → **从 VSIX 安装…** → 选择文件 → 重载窗口。
+
+> 卸载：在扩展列表中找到 “Ark Coding Plan 用量”，点击卸载后重载窗口即可。
 
 ## 环境要求
 
 - Trae 或 VS Code 1.90 及以上
-- 本机已安装 [arkcli](https://www.volcengine.com/)，满足以下任一条件即可：
-  - 安装了 DSH，插件会自动探测其内置的 arkcli
-  - arkcli 在系统 PATH 中
+- 本机存在可用的 **arkcli** 命令行工具，满足以下任一条件：
+  - 安装了 DeepSeek Harness（DSH）：插件会自动探测其内置的 arkcli（位于 `~/.dsh/ark-coding/cli/bin/`），无需额外配置
+  - arkcli 已在系统 PATH 中
   - 在设置里通过 `traeArkUsage.arkcliPath` 显式指定可执行文件路径
+
+> arkcli 是火山方舟 Coding Plan 的官方命令行客户端，随 DSH 内置分发，本仓库不提供其下载。
 
 ## 快速开始
 
-1. 安装扩展后，命令面板执行 **`Ark: 管理账号（登录/退出）`**
+1. 安装扩展并重载窗口后，命令面板（`Ctrl+Shift+P`）执行 **`Ark: 管理账号（登录/退出）`**
 2. 在打开的账号面板中点击 **登录新账号**，浏览器会自动跳转到火山引擎 SSO 授权页
 3. 完成授权后面板自动出现该账号，状态栏开始展示用量
 4. 需要多个账号时重复登录即可，插件按 `account_id` 自动去重
 
 ## 命令
+
+在命令面板（`Ctrl+Shift+P`）中输入 `Ark` 可检索到以下命令：
 
 | 命令 | 说明 |
 | --- | --- |
@@ -70,7 +95,7 @@ npm i -g @vscode/vsce
 vsce package --no-dependencies
 ```
 
-生成的 `.vsix` 可通过 Trae / VS Code 的“从 VSIX 安装”加载。
+生成的 `.vsix` 文件按上文“安装方式”加载即可，产物已被 `.gitignore` 忽略，不会进入版本库。
 
 ## 许可证
 

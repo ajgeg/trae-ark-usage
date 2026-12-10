@@ -1,0 +1,446 @@
+const vscode = require('vscode')
+const cp = require('child_process')
+const fs = require('fs')
+const os = require('os')
+const path = require('path')
+
+const WINDOW_LABELS = { session: '5 小时', weekly: '本周', monthly: '本月' }
+const PRODUCT = 'coding-plan'
+const LOGIN_TIMEOUT_MS = 5 * 60 * 1000
+
+let contextRef
+let panel
+let loginProcess
+let loginTimer
+let lastLoginHome
+const statusItems = new Map() // account_id -> StatusBarItem
+let refreshTimer
+
+const cfg = () => vscode.workspace.getConfiguration('traeArkUsage')
+const isWin = process.platform === 'win32'
+
+function arkcliBin() {
+  const configured = String(cfg().get('arkcliPath', '') || '').trim()
+  const candidates = []
+  if (configured) candidates.push(configured)
+  candidates.push(path.join(os.homedir(), '.dsh', 'ark-coding', 'cli', 'bin', isWin ? 'arkcli.exe' : 'arkcli'))
+  for (const c of candidates) {
+    try { if (fs.existsSync(c)) return c } catch (e) { /* 探测下一个 */ }
+  }
+  return 'arkcli'
+}
+
+/** 插件自管账号根：globalStorage/accounts */
+function managedRoot() {
+  const root = path.join(contextRef.globalStorageUri.fsPath, 'accounts')
+  fs.mkdirSync(root, { recursive: true })
+  return root
+}
+
+/** Windows 仅注入 USERPROFILE；类 Unix 用 HOME */
+function buildEnv(home) {
+  const env = Object.assign({}, process.env)
+  if (isWin) { env.USERPROFILE = home; delete env.HOME } else { env.HOME = home }
+  return env
+}
+
+function execArk(args, home, extra = {}) {
+  return new Promise((resolve, reject) => {
+    cp.execFile(
+      arkcliBin(), args,
+      Object.assign({ env: buildEnv(home), timeout: 30000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }, extra),
+      (error, stdout, stderr) => {
+        const text = typeof stdout === 'string' ? stdout.trim() : ''
+        const start = text.indexOf('{')
+        if (start >= 0) {
+          try {
+            const value = JSON.parse(text.slice(start))
+            if (value && value.ok === false) {
+              reject(new Error((value.error && value.error.message) || 'arkcli 返回失败')); return
+            }
+            resolve(value); return
+          } catch (e) { /* 落到错误分支 */ }
+        }
+        reject(new Error((stderr && stderr.trim()) || (error && error.message) || 'arkcli 无有效输出'))
+      },
+    )
+  })
+}
+
+/** 读取 DSH 自动发现的账号根（只读，不写入） */
+function dshHomes() {
+  const accounts = path.join(os.homedir(), '.dsh', 'ark-coding', 'accounts')
+  let dirs
+  try { dirs = fs.readdirSync(accounts, { withFileTypes: true }) } catch (e) { return [] }
+  const out = []
+  for (const d of dirs) {
+    if (!d.isDirectory()) continue
+    const home = path.join(accounts, d.name)
+    const cfgFile = path.join(home, '.arkcli', 'config.yaml')
+    try {
+      if (!fs.readFileSync(cfgFile, 'utf8').includes(PRODUCT)) continue
+      out.push({ home, mtime: fs.statSync(cfgFile).mtimeMs })
+    } catch (e) { /* 无凭据跳过 */ }
+  }
+  return out.sort((a, b) => b.mtime - a.mtime).map((x) => x.home)
+}
+
+/** 插件自管账号根 */
+function managedHomes() {
+  const root = managedRoot()
+  let dirs
+  try { dirs = fs.readdirSync(root, { withFileTypes: true }) } catch (e) { return [] }
+  return dirs.filter((d) => d.isDirectory()).map((d) => path.join(root, d.name))
+}
+
+/** 汇总所有候选配置根，并标注来源 */
+function allHomes() {
+  const homes = []
+  for (const home of managedHomes()) homes.push({ home, source: 'plugin' })
+  for (const home of dshHomes()) homes.push({ home, source: 'dsh' })
+  return homes
+}
+
+async function whoami(home) {
+  const v = await execArk(['auth', 'whoami', '--format', 'json'], home)
+  const accountId = String(v.account_id || v.user_id || '').trim()
+  if (!accountId) throw new Error('whoami 未返回账号标识')
+  return { accountId, name: String(v.name || v.user_name || '').trim() }
+}
+
+async function usage(home) {
+  return execArk(['usage', 'plan', '--product', PRODUCT, '--format', 'json'], home)
+}
+
+const clamp = (n) => Math.max(0, Math.min(100, typeof n === 'number' && Number.isFinite(n) ? n : 0))
+const fmtPct = (v) => (v >= 10 ? `${Math.round(v)}%` : `${Math.round(v) === v ? Math.round(v) : v.toFixed(1)}%`)
+function fmtReset(iso) {
+  if (!iso) return '—'
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+  const p = (n) => String(n).padStart(2, '0')
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+}
+function shortName(name) {
+  const t = (name || '账号').trim() || '账号'
+  return t.length <= 6 ? t : `${t.slice(0, 6)}…`
+}
+function pickItem(v) {
+  const items = (v && Array.isArray(v.items)) ? v.items : []
+  return items.find((i) => i && i.product === PRODUCT && i.subscribed !== false) || items.find((i) => i && i.subscribed !== false) || items[0]
+}
+
+/** 枚举并按 account_id 去重，返回账号清单 */
+async function listAccounts() {
+  const byId = new Map()
+  const failures = []
+  await Promise.all(allHomes().map(async ({ home, source }) => {
+    try {
+      const id = await whoami(home)
+      const existing = byId.get(id.accountId)
+      // 插件自管优先于 DSH；同源时保留 config 较新者
+      if (!existing || (source === 'plugin' && existing.source !== 'plugin')) {
+        byId.set(id.accountId, { accountId: id.accountId, name: id.name, home, source })
+      }
+    } catch (e) {
+      failures.push({ home, source, error: String(e.message || e) })
+    }
+  }))
+  return { accounts: [...byId.values()], failures }
+}
+
+function buildTooltip(value, item, periods, name, accountId) {
+  const viewer = (value && value.viewer) || {}
+  const tip = new vscode.MarkdownString()
+  tip.appendMarkdown(`**火山方舟 ${item && item.product ? item.product : 'Coding Plan'}** · ${name || viewer.user_name || '账号'}`)
+  if (accountId || viewer.account_id) tip.appendMarkdown(`\n\n账号 ID：${accountId || viewer.account_id}`)
+  tip.appendMarkdown('\n\n| 窗口 | 已用 | 剩余 | 重置 |\n| --- | --- | --- | --- |\n')
+  for (const p of periods) {
+    const used = clamp(p.percent)
+    tip.appendMarkdown(`| ${WINDOW_LABELS[p.label] || p.label} | ${fmtPct(used)} | ${fmtPct(100 - used)} | ${fmtReset(p.reset_at)} |\n`)
+  }
+  tip.appendMarkdown('\n\n点击刷新 · 右键管理账号')
+  return tip
+}
+
+async function refresh() {
+  const { accounts, failures } = await listAccounts()
+  const multi = accounts.length > 1
+  const active = new Set()
+
+  await Promise.all(accounts.map(async (account) => {
+    active.add(account.accountId)
+    let item = statusItems.get(account.accountId)
+    if (!item) {
+      item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100)
+      item.command = 'traeArkUsage.refresh'
+      statusItems.set(account.accountId, item)
+    }
+    try {
+      const value = await usage(account.home)
+      const plan = pickItem(value)
+      const periods = (plan && Array.isArray(plan.periods)) ? plan.periods : []
+      const session = periods.find((p) => p.label === 'session') || periods[0]
+      if (!session) throw new Error('返回结果里没有额度窗口')
+      const used = clamp(session.percent)
+      const shown = cfg().get('showRemaining', false) ? 100 - used : used
+      item.text = multi ? `$(graph) ${shortName(account.name)} ${fmtPct(shown)}` : `$(graph) Ark ${WINDOW_LABELS[session.label] || session.label} ${fmtPct(shown)}`
+      item.color = used >= 90 ? new vscode.ThemeColor('statusBarItem.errorBackground') : used >= 60 ? new vscode.ThemeColor('statusBarItem.warningBackground') : undefined
+      item.tooltip = buildTooltip(value, plan, periods, account.name, account.accountId)
+      item.show()
+    } catch (e) {
+      item.text = `$(warning) ${shortName(account.name)} 异常`
+      item.tooltip = `**查询失败**\n\n${String(e.message || e)}`
+      item.show()
+    }
+  }))
+
+  // 清理已登出/消失的账号条目
+  for (const [id, item] of statusItems) {
+    if (!active.has(id)) { item.dispose(); statusItems.delete(id) }
+  }
+  if (panel) postAccountList(accounts, failures)
+}
+
+/* ---------------- 登录（no-browser SSO 两阶段） ---------------- */
+
+function startLoginProcess(home) {
+  return new Promise((resolve, reject) => {
+    const args = ['auth', 'login', '--no-browser', '--format', 'json']
+    const child = cp.spawn(arkcliBin(), args, { env: buildEnv(home), windowsHide: true })
+    let stderr = ''
+    let url = ''
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk.toString()
+      const m = stderr.match(/https:\/\/[^\s]+/)
+      if (m && !url) { url = m[0]; resolve({ child, url }) }
+    })
+    child.on('error', reject)
+    loginTimer = setTimeout(() => {
+      try { child.kill() } catch (e) { /* 忽略 */ }
+      reject(new Error('登录超时（5 分钟未完成授权）'))
+    }, LOGIN_TIMEOUT_MS)
+    // 进程退出意味着本地回调收到授权、登录完成（或失败）
+    child.on('exit', (code) => {
+      clearTimeout(loginTimer)
+      if (code === 0 && loginProcess === child) {
+        loginProcess = null
+        if (panel) panel.webview.postMessage({ type: 'loginDone' })
+        vscode.window.showInformationMessage('Ark 账号登录成功')
+        refresh()
+      } else if (loginProcess === child) {
+        loginProcess = null
+        if (panel) panel.webview.postMessage({ type: 'loginFailed', error: `登录进程退出（code ${code}）` })
+      }
+    })
+    loginProcess = child
+  })
+}
+
+async function cmdLogin() {
+  const home = path.join(managedRoot(), `acct-${Date.now().toString(36)}`)
+  fs.mkdirSync(home, { recursive: true })
+  lastLoginHome = home
+  ensurePanel()
+  panel.webview.postMessage({ type: 'loginStarting' })
+  try {
+    const { url } = await startLoginProcess(home)
+    panel.webview.postMessage({ type: 'loginUrl', url })
+    vscode.env.openExternal(vscode.Uri.parse(url))
+  } catch (e) {
+    panel.webview.postMessage({ type: 'loginFailed', error: String(e.message || e) })
+  }
+}
+
+function cmdCancelLogin() {
+  if (loginTimer) clearTimeout(loginTimer)
+  if (loginProcess) { try { loginProcess.kill() } catch (e) { /* 忽略 */ } loginProcess = null }
+  if (panel) panel.webview.postMessage({ type: 'loginCancelled' })
+}
+
+/** 跨设备 code 兜底：另起进程喂回授权码 */
+async function submitCode(home, code) {
+  try {
+    await execArk(['auth', 'login', '--no-browser', '--code', code, '--format', 'json'], home, { timeout: 60000 })
+    if (panel) panel.webview.postMessage({ type: 'loginDone' })
+    vscode.window.showInformationMessage('Ark 账号登录成功')
+    refresh()
+  } catch (e) {
+    if (panel) panel.webview.postMessage({ type: 'loginFailed', error: String(e.message || e) })
+  }
+}
+
+async function cmdLogout(accountId) {
+  const { accounts } = await listAccounts()
+  const target = accounts.find((a) => a.accountId === accountId)
+  if (!target) { vscode.window.showWarningMessage('未找到该账号'); return }
+  if (target.source !== 'plugin') {
+    vscode.window.showWarningMessage('该账号由 DSH 管理，请在 DSH 中退出登录')
+    return
+  }
+  const pick = await vscode.window.showWarningMessage(`确认退出账号 ${target.name}（${target.accountId}）？`, { modal: true }, '退出登录')
+  if (pick !== '退出登录') return
+  try {
+    await execArk(['auth', 'logout'], target.home)
+  } catch (e) { /* 即便 cli 报错也清理本地目录 */ }
+  try { fs.rmSync(target.home, { recursive: true, force: true }) } catch (e) { /* 忽略 */ }
+  vscode.window.showInformationMessage(`已退出 ${target.name}`)
+  refresh()
+}
+
+/* ---------------- Webview 账号管理面板 ---------------- */
+
+function ensurePanel() {
+  if (panel) { panel.reveal(); return panel }
+  panel = vscode.window.createWebviewPanel('traeArkUsage.accounts', 'Ark 账号管理', vscode.ViewColumn.Active, {
+    enableScripts: true, retainContextWhenHidden: true,
+  })
+  panel.iconPath = new vscode.ThemeIcon('account')
+  panel.webview.html = webviewHtml(panel.webview)
+  panel.webview.onDidReceiveMessage(handleWebviewMessage, undefined, contextRef.subscriptions)
+  panel.onDidDispose(() => { panel = undefined; cmdCancelLogin() }, null, contextRef.subscriptions)
+  return panel
+}
+
+async function handleWebviewMessage(msg) {
+  if (msg.type === 'ready' || msg.type === 'refreshList') {
+    const { accounts, failures } = await listAccounts()
+    postAccountList(accounts, failures)
+  } else if (msg.type === 'login') {
+    cmdLogin()
+  } else if (msg.type === 'cancelLogin') {
+    cmdCancelLogin()
+  } else if (msg.type === 'submitCode') {
+    if (lastLoginHome && msg.code) submitCode(lastLoginHome, String(msg.code).trim())
+  } else if (msg.type === 'logout') {
+    cmdLogout(String(msg.accountId))
+  } else if (msg.type === 'openUrl') {
+    vscode.env.openExternal(vscode.Uri.parse(msg.url))
+  }
+}
+
+async function postAccountList(accounts, failures) {
+  if (!panel) return
+  panel.webview.postMessage({
+    type: 'accountList',
+    accounts: accounts.map((a) => ({ accountId: a.accountId, name: a.name, source: a.source })),
+    failures: failures || [],
+  })
+}
+
+function webviewHtml(webview) {
+  const nonce = getNonce()
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}';">
+<style nonce="${nonce}">
+  body { font-family: var(--vscode-font-family); color: var(--vscode-foreground); background: var(--vscode-editor-background); padding: 18px; font-size: 13px; }
+  h2 { margin: 0 0 14px; font-weight: 600; }
+  .card { border: 1px solid var(--vscode-panel-border); border-radius: 8px; padding: 12px 14px; margin-bottom: 10px; display: flex; align-items: center; justify-content: space-between; }
+  .meta .name { font-weight: 600; font-size: 14px; }
+  .meta .id { color: var(--vscode-descriptionForeground); margin-top: 3px; font-size: 12px; }
+  .badge { font-size: 11px; padding: 1px 7px; border-radius: 9px; margin-left: 8px; border: 1px solid var(--vscode-panel-border); color: var(--vscode-descriptionForeground); }
+  button { background: var(--vscode-button-background); color: var(--vscode-button-foreground); border: none; border-radius: 5px; padding: 6px 14px; cursor: pointer; font-size: 13px; }
+  button.secondary { background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); }
+  button:hover { opacity: .9; }
+  .login-box { border: 1px dashed var(--vscode-panel-border); border-radius: 8px; padding: 16px; margin-top: 16px; }
+  .login-box a { color: var(--vscode-textLink-foreground); word-break: break-all; }
+  .muted { color: var(--vscode-descriptionForeground); }
+  .spin { animation: spin 1.2s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  input { width: 100%; box-sizing: border-box; background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border); border-radius: 5px; padding: 7px 9px; margin: 8px 0; }
+  .row { display: flex; gap: 8px; margin-top: 8px; }
+  .err { color: var(--vscode-errorForeground); margin-top: 8px; }
+</style>
+</head>
+<body>
+  <h2>火山方舟账号</h2>
+  <div id="list"></div>
+  <div class="login-box">
+    <div id="loginIdle">
+      <div style="font-weight:600;margin-bottom:6px;">添加账号</div>
+      <div class="muted" style="margin-bottom:10px;">通过火山引擎 SSO 授权登录，凭据保存在本插件独立目录，与 DSH 互不影响。</div>
+      <button id="btnLogin">登录新账号</button>
+    </div>
+    <div id="loginBusy" style="display:none;">
+      <div style="font-weight:600;"><span class="spin">⟳</span> 等待浏览器授权…</div>
+      <div class="muted" style="margin:8px 0;">浏览器应已自动打开；若未打开，请点击下方链接手动访问：</div>
+      <a id="loginUrl" href="#"></a>
+      <div class="muted" style="margin-top:12px;">跨设备授权？把浏览器显示的 base64 授权码粘贴到这里：</div>
+      <input id="codeInput" placeholder="粘贴授权码（可选）"/>
+      <div class="row">
+        <button id="btnCode" class="secondary">提交授权码</button>
+        <button id="btnCancel" class="secondary">取消登录</button>
+      </div>
+      <div id="loginErr" class="err" style="display:none;"></div>
+    </div>
+  </div>
+<script nonce="${nonce}">
+  const vscode = acquireVsCodeApi()
+  const $ = (id) => document.getElementById(id)
+  $('btnLogin').onclick = () => vscode.postMessage({ type: 'login' })
+  $('btnCancel').onclick = () => vscode.postMessage({ type: 'cancelLogin' })
+  $('btnCode').onclick = () => { const c = $('codeInput').value.trim(); if (c) vscode.postMessage({ type: 'submitCode', code: c }) }
+  $('loginUrl').onclick = (e) => { e.preventDefault(); vscode.postMessage({ type: 'openUrl', url: $('loginUrl').href }) }
+  window.addEventListener('message', (ev) => {
+    const m = ev.data
+    if (m.type === 'accountList') renderList(m.accounts, m.failures)
+    else if (m.type === 'loginStarting') { $('loginIdle').style.display = 'none'; $('loginBusy').style.display = 'block'; $('loginErr').style.display = 'none'; $('codeInput').value = '' }
+    else if (m.type === 'loginUrl') { $('loginUrl').href = m.url; $('loginUrl').textContent = m.url }
+    else if (m.type === 'loginDone') { resetLogin(); vscode.postMessage({ type: 'refreshList' }) }
+    else if (m.type === 'loginCancelled') { resetLogin() }
+    else if (m.type === 'loginFailed') { $('loginErr').textContent = m.error || '登录失败'; $('loginErr').style.display = 'block' }
+  })
+  function resetLogin(){ $('loginIdle').style.display='block'; $('loginBusy').style.display='none' }
+  function renderList(accounts, failures){
+    const el = $('list')
+    if (!accounts.length) { el.innerHTML = '<div class="muted">尚未登录任何账号，点击下方按钮添加。</div>'; return }
+    el.innerHTML = accounts.map(a =>
+      '<div class="card"><div class="meta"><div class="name">' + escapeHtml(a.name) +
+      '<span class="badge">' + (a.source === 'plugin' ? '插件' : 'DSH') + '</span></div>' +
+      '<div class="id">账号 ID：' + escapeHtml(a.accountId) + '</div></div>' +
+      (a.source === 'plugin' ? '<button class="secondary" data-logout="' + escapeHtml(a.accountId) + '">退出</button>' : '') +
+      '</div>').join('')
+    el.querySelectorAll('button[data-logout]').forEach(b => b.onclick = () => vscode.postMessage({ type: 'logout', accountId: b.dataset.logout }))
+  }
+  function escapeHtml(s){ return String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])) }
+  vscode.postMessage({ type: 'ready' })
+</script>
+</body>
+</html>`
+}
+
+function getNonce() {
+  return Array.from({ length: 24 }, () => Math.floor(Math.random() * 256).toString(16).padStart(2, '0')).join('')
+}
+
+function startTimer() {
+  if (refreshTimer) clearInterval(refreshTimer)
+  const min = Math.max(1, Number(cfg().get('intervalMinutes', 5)) || 5)
+  refreshTimer = setInterval(refresh, min * 60 * 1000)
+}
+
+function activate(context) {
+  contextRef = context
+  context.subscriptions.push(
+    vscode.commands.registerCommand('traeArkUsage.manageAccounts', () => ensurePanel()),
+    vscode.commands.registerCommand('traeArkUsage.login', cmdLogin),
+    vscode.commands.registerCommand('traeArkUsage.refresh', refresh),
+    vscode.commands.registerCommand('traeArkUsage.openConsole', () => vscode.env.openExternal(vscode.Uri.parse('https://console.volcengine.com/ark'))),
+    vscode.workspace.onDidChangeConfiguration((e) => { if (e.affectsConfiguration('traeArkUsage')) { startTimer(); refresh() } }),
+  )
+  refresh()
+  startTimer()
+}
+
+function deactivate() {
+  if (refreshTimer) clearInterval(refreshTimer)
+  if (loginTimer) clearTimeout(loginTimer)
+  if (loginProcess) { try { loginProcess.kill() } catch (e) { /* 忽略 */ } }
+  for (const item of statusItems.values()) item.dispose()
+  statusItems.clear()
+}
+
+module.exports = { activate, deactivate }

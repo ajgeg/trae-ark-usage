@@ -1,0 +1,91 @@
+{
+  "name": "trae-ark-usage",
+  "displayName": "Ark Coding Plan 用量",
+  "description": "多账号管理火山方舟 Coding Plan 用量：支持 SSO 登录、账号切换与状态栏额度展示",
+  "version": "0.4.0",
+  "publisher": "ajgeg",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ajgeg/trae-ark-usage.git"
+  },
+  "bugs": {
+    "url": "https://github.com/ajgeg/trae-ark-usage/issues"
+  },
+  "homepage": "https://github.com/ajgeg/trae-ark-usage#readme",
+  "keywords": [
+    "volcengine",
+    "ark",
+    "coding-plan",
+    "usage",
+    "trae"
+  ],
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "traeArkUsage.manageAccounts",
+        "title": "Ark: 管理账号（登录/退出）"
+      },
+      {
+        "command": "traeArkUsage.login",
+        "title": "Ark: 登录新账号"
+      },
+      {
+        "command": "traeArkUsage.refresh",
+        "title": "Ark 用量: 刷新"
+      },
+      {
+        "command": "traeArkUsage.openConsole",
+        "title": "Ark 用量: 打开控制台"
+      }
+    ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "traeArkUsage.login",
+          "when": "false"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Ark Coding Plan 用量",
+      "properties": {
+        "traeArkUsage.arkcliPath": {
+          "type": "string",
+          "default": "",
+          "description": "arkcli 可执行文件路径。留空则自动查找 DSH 内置版本或 PATH 中的 arkcli。"
+        },
+        "traeArkUsage.product": {
+          "type": "string",
+          "default": "coding-plan",
+          "enum": [
+            "coding-plan",
+            "coding-plan-team"
+          ],
+          "description": "套餐类型：个人版 coding-plan，团队版 coding-plan-team。"
+        },
+        "traeArkUsage.intervalMinutes": {
+          "type": "number",
+          "default": 5,
+          "minimum": 1,
+          "description": "自动刷新间隔（分钟）。"
+        },
+        "traeArkUsage.showRemaining": {
+          "type": "boolean",
+          "default": false,
+          "description": "状态栏显示剩余百分比。默认显示已用百分比。"
+        }
+      }
+    }
+  }
+}

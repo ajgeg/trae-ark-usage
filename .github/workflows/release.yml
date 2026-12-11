@@ -1,0 +1,42 @@
+name: Release
+
+# 推送 v 开头的 tag 时自动打包 VSIX 并发布 GitHub Release
+# 认证使用 GitHub 自动注入的 GITHUB_TOKEN，无需配置任何个人 PAT
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install vsce
+        run: npm i -g @vscode/vsce
+
+      - name: Verify tag matches package.json version
+        run: |
+          PKG_VERSION=$(node -p "require('./package.json').version")
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          if [ "$PKG_VERSION" != "$TAG_VERSION" ]; then
+            echo "::error::package.json version ($PKG_VERSION) does not match tag ($GITHUB_REF_NAME)"
+            exit 1
+          fi
+          echo "Releasing v$PKG_VERSION"
+
+      - name: Package VSIX
+        run: vsce package --no-dependencies
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release create "${GITHUB_REF_NAME}" *.vsix --title "${GITHUB_REF_NAME}" --generate-notes

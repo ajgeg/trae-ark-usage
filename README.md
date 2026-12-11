@@ -70,6 +70,12 @@
 | `traeArkUsage.product` | `coding-plan` | 套餐类型，个人版 `coding-plan`、团队版 `coding-plan-team` |
 | `traeArkUsage.intervalMinutes` | `5` | 自动刷新间隔（分钟），最小 1 |
 | `traeArkUsage.showRemaining` | `false` | 状态栏显示剩余百分比，默认显示已用百分比 |
+| `traeArkUsage.alertOnThreshold` | `true` | 用量跨过 60% / 90% 阈值时弹出一次性通知，同一档位只提醒一次，回落后再次跨过才重复 |
+
+## 阈值告警与诊断
+
+- **阈值告警**：当前窗口用量跨过 60% 时弹警告、跨过 90% 时弹错误通知，通知内可一键打开火山方舟控制台。同一档位只提醒一次，避免每个刷新周期重复打扰；用量回落到阈值以下后再次跨过才会重新提醒，可用 `traeArkUsage.alertOnThreshold` 关闭。
+- **诊断日志**：扩展在输出面板提供名为 **Ark Usage** 的通道（`Ctrl+Shift+U` 后在右侧下拉选择），记录每次刷新识别到的账号、各账号用量以及查询失败的具体原因，排查“状态栏显示异常”时优先查看这里。
 
 ## 工作原理
 

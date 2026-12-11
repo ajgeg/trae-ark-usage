@@ -7,6 +7,7 @@ const path = require('path')
 const WINDOW_LABELS = { session: '5 小时', weekly: '本周', monthly: '本月' }
 const PRODUCT = 'coding-plan'
 const LOGIN_TIMEOUT_MS = 5 * 60 * 1000
+const WARN_THRESHOLDS = [60, 90] // 跨阈值触发一次主动告警（百分比）
 
 let contextRef
 let panel
@@ -15,9 +16,31 @@ let loginTimer
 let lastLoginHome
 const statusItems = new Map() // account_id -> StatusBarItem
 let refreshTimer
+let output
+const alertLevel = new Map() // account_id -> 已告警的最高阈值档位，回落再升才重复
 
 const cfg = () => vscode.workspace.getConfiguration('traeArkUsage')
 const isWin = process.platform === 'win32'
+
+function log(msg) {
+  if (!output) output = vscode.window.createOutputChannel('Ark Usage')
+  const t = new Date().toISOString().replace('T', ' ').slice(0, 19)
+  output.appendLine(`[${t}] ${msg}`)
+}
+
+/** 仅在跨过更高阈值档位时弹一次通知；用量回落到档位以下后重置 */
+function checkThreshold(account, used) {
+  if (!cfg().get('alertOnThreshold', true)) return
+  const reached = WARN_THRESHOLDS.filter((x) => used >= x).length // 0/1/2 档
+  const prev = alertLevel.get(account.accountId) || 0
+  if (reached > prev) {
+    const threshold = WARN_THRESHOLDS[reached - 1]
+    const level = reached >= 2 ? vscode.window.showErrorMessage : vscode.window.showWarningMessage
+    level.call(vscode.window, `Ark 账号 ${account.name} 用量已达 ${fmtPct(used)}（阈值 ${threshold}%），请注意额度`, '打开控制台')
+      .then((pick) => { if (pick === '打开控制台') vscode.env.openExternal(vscode.Uri.parse('https://console.volcengine.com/ark')) })
+  }
+  alertLevel.set(account.accountId, reached)
+}
 
 function arkcliBin() {
   const configured = String(cfg().get('arkcliPath', '') || '').trim()
@@ -167,6 +190,8 @@ async function refresh() {
   const { accounts, failures } = await listAccounts()
   const multi = accounts.length > 1
   const active = new Set()
+  log(`刷新开始：识别到 ${accounts.length} 个账号${failures.length ? `，${failures.length} 个目录解析失败` : ''}`)
+  failures.forEach((f) => log(`  目录解析失败 [${f.source}] ${f.home}：${f.error}`))
 
   await Promise.all(accounts.map(async (account) => {
     active.add(account.accountId)
@@ -188,16 +213,19 @@ async function refresh() {
       item.color = used >= 90 ? new vscode.ThemeColor('statusBarItem.errorBackground') : used >= 60 ? new vscode.ThemeColor('statusBarItem.warningBackground') : undefined
       item.tooltip = buildTooltip(value, plan, periods, account.name, account.accountId)
       item.show()
+      checkThreshold(account, used)
+      log(`  ${account.name}(${account.accountId}) [${account.source}] 已用 ${fmtPct(used)}`)
     } catch (e) {
       item.text = `$(warning) ${shortName(account.name)} 异常`
       item.tooltip = `**查询失败**\n\n${String(e.message || e)}`
       item.show()
+      log(`  ${account.name}(${account.accountId}) 查询失败：${String(e.message || e)}`)
     }
   }))
 
-  // 清理已登出/消失的账号条目
+  // 清理已登出/消失的账号条目及其告警档位
   for (const [id, item] of statusItems) {
-    if (!active.has(id)) { item.dispose(); statusItems.delete(id) }
+    if (!active.has(id)) { item.dispose(); statusItems.delete(id); alertLevel.delete(id) }
   }
   if (panel) postAccountList(accounts, failures)
 }
@@ -441,6 +469,7 @@ function deactivate() {
   if (loginProcess) { try { loginProcess.kill() } catch (e) { /* 忽略 */ } }
   for (const item of statusItems.values()) item.dispose()
   statusItems.clear()
+  if (output) { output.dispose(); output = undefined }
 }
 
 module.exports = { activate, deactivate }

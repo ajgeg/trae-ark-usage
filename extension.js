@@ -1,7 +1,6 @@
 const vscode = require('vscode')
 const cp = require('child_process')
 const fs = require('fs')
-const os = require('os')
 const path = require('path')
 
 const WINDOW_LABELS = { session: '5 小时', weekly: '本周', monthly: '本月' }
@@ -42,15 +41,40 @@ function checkThreshold(account, used) {
   alertLevel.set(account.accountId, reached)
 }
 
-function arkcliBin() {
+/** 解析 arkcli：优先配置路径，否则在 PATH 中手动探测（Windows 下 Node 不按 PATHEXT 自动解析） */
+function resolveArkcli() {
   const configured = String(cfg().get('arkcliPath', '') || '').trim()
-  const candidates = []
-  if (configured) candidates.push(configured)
-  candidates.push(path.join(os.homedir(), '.dsh', 'ark-coding', 'cli', 'bin', isWin ? 'arkcli.exe' : 'arkcli'))
-  for (const c of candidates) {
-    try { if (fs.existsSync(c)) return c } catch (e) { /* 探测下一个 */ }
+  if (configured) {
+    try { if (fs.existsSync(configured)) return configured } catch (e) { /* 路径无效则落到 PATH */ }
+  }
+  if (isWin) {
+    const dirs = String(process.env.PATH || '').split(path.delimiter).filter(Boolean)
+    for (const dir of dirs) {
+      for (const ext of ['.exe', '.cmd', '.bat']) {
+        const candidate = path.join(dir, `arkcli${ext}`)
+        try { if (fs.existsSync(candidate)) return candidate } catch (e) { /* 忽略无权限目录 */ }
+      }
+    }
   }
   return 'arkcli'
+}
+
+/** Windows 下 .cmd/.bat 批处理无法直接 spawn，必须经 cmd 解释器启动 */
+function useShell(bin) {
+  return isWin && /\.(cmd|bat)$/i.test(bin)
+}
+
+/** 结束子进程：Windows 经 shell 启动时存在 cmd 包装层，需 /T 连带进程树一起终止 */
+function killProcess(child) {
+  if (!child) return
+  if (isWin) {
+    try {
+      const killer = cp.spawn('taskkill', ['/pid', child.pid, '/T', '/F'], { windowsHide: true })
+      killer.on('error', () => { try { child.kill() } catch (e2) { /* 忽略 */ } })
+      return
+    } catch (e) { /* 落到 kill */ }
+  }
+  try { child.kill() } catch (e) { /* 忽略 */ }
 }
 
 /** 插件自管账号根：globalStorage/accounts */
@@ -69,9 +93,10 @@ function buildEnv(home) {
 
 function execArk(args, home, extra = {}) {
   return new Promise((resolve, reject) => {
+    const bin = resolveArkcli()
     cp.execFile(
-      arkcliBin(), args,
-      Object.assign({ env: buildEnv(home), timeout: 30000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }, extra),
+      bin, args,
+      Object.assign({ env: buildEnv(home), timeout: 30000, windowsHide: true, shell: useShell(bin), maxBuffer: 4 * 1024 * 1024 }, extra),
       (error, stdout, stderr) => {
         const text = typeof stdout === 'string' ? stdout.trim() : ''
         const start = text.indexOf('{')
@@ -90,25 +115,7 @@ function execArk(args, home, extra = {}) {
   })
 }
 
-/** 读取 DSH 自动发现的账号根（只读，不写入） */
-function dshHomes() {
-  const accounts = path.join(os.homedir(), '.dsh', 'ark-coding', 'accounts')
-  let dirs
-  try { dirs = fs.readdirSync(accounts, { withFileTypes: true }) } catch (e) { return [] }
-  const out = []
-  for (const d of dirs) {
-    if (!d.isDirectory()) continue
-    const home = path.join(accounts, d.name)
-    const cfgFile = path.join(home, '.arkcli', 'config.yaml')
-    try {
-      if (!fs.readFileSync(cfgFile, 'utf8').includes(PRODUCT)) continue
-      out.push({ home, mtime: fs.statSync(cfgFile).mtimeMs })
-    } catch (e) { /* 无凭据跳过 */ }
-  }
-  return out.sort((a, b) => b.mtime - a.mtime).map((x) => x.home)
-}
-
-/** 插件自管账号根 */
+/** 插件自管账号根：globalStorage/accounts 下的每个目录是一个独立账号配置根 */
 function managedHomes() {
   const root = managedRoot()
   let dirs
@@ -116,12 +123,31 @@ function managedHomes() {
   return dirs.filter((d) => d.isDirectory()).map((d) => path.join(root, d.name))
 }
 
-/** 汇总所有候选配置根，并标注来源 */
-function allHomes() {
-  const homes = []
-  for (const home of managedHomes()) homes.push({ home, source: 'plugin' })
-  for (const home of dshHomes()) homes.push({ home, source: 'dsh' })
-  return homes
+/**
+ * 一次性迁移：早期版本扩展 ID 为 local.trae-ark-usage，发布者改名后 globalStorage
+ * 目录随扩展 ID 变化，旧账号配置根不会自动跟随，需在激活时迁入当前存储。
+ * 已存在同名目录时跳过，绝不覆盖现有凭据。
+ */
+function migrateLegacyAccounts() {
+  const storageDir = path.dirname(contextRef.globalStorageUri.fsPath)
+  const legacyRoot = path.join(storageDir, 'local.trae-ark-usage', 'accounts')
+  if (!fs.existsSync(legacyRoot)) return
+  const targetRoot = managedRoot()
+  let migrated = 0
+  let entries
+  try { entries = fs.readdirSync(legacyRoot, { withFileTypes: true }) } catch (e) { return }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue
+    const target = path.join(targetRoot, entry.name)
+    if (fs.existsSync(target)) continue
+    try {
+      fs.cpSync(path.join(legacyRoot, entry.name), target, { recursive: true })
+      migrated += 1
+    } catch (e) {
+      log(`旧版账号目录迁移失败 ${entry.name}：${String(e.message || e)}`)
+    }
+  }
+  if (migrated) log(`已从旧版存储迁移 ${migrated} 个账号配置根`)
 }
 
 async function whoami(home) {
@@ -153,20 +179,19 @@ function pickItem(v) {
   return items.find((i) => i && i.product === PRODUCT && i.subscribed !== false) || items.find((i) => i && i.subscribed !== false) || items[0]
 }
 
-/** 枚举并按 account_id 去重，返回账号清单 */
+/** 枚举自管账号配置根并按 account_id 去重，返回账号清单 */
 async function listAccounts() {
   const byId = new Map()
   const failures = []
-  await Promise.all(allHomes().map(async ({ home, source }) => {
+  await Promise.all(managedHomes().map(async (home) => {
     try {
       const id = await whoami(home)
-      const existing = byId.get(id.accountId)
-      // 插件自管优先于 DSH；同源时保留 config 较新者
-      if (!existing || (source === 'plugin' && existing.source !== 'plugin')) {
-        byId.set(id.accountId, { accountId: id.accountId, name: id.name, home, source })
+      // 同一账号重复登录时只保留一条
+      if (!byId.has(id.accountId)) {
+        byId.set(id.accountId, { accountId: id.accountId, name: id.name, home })
       }
     } catch (e) {
-      failures.push({ home, source, error: String(e.message || e) })
+      failures.push({ home, error: String(e.message || e) })
     }
   }))
   return { accounts: [...byId.values()], failures }
@@ -191,7 +216,7 @@ async function refresh() {
   const multi = accounts.length > 1
   const active = new Set()
   log(`刷新开始：识别到 ${accounts.length} 个账号${failures.length ? `，${failures.length} 个目录解析失败` : ''}`)
-  failures.forEach((f) => log(`  目录解析失败 [${f.source}] ${f.home}：${f.error}`))
+  failures.forEach((f) => log(`  目录解析失败 ${f.home}：${f.error}`))
 
   await Promise.all(accounts.map(async (account) => {
     active.add(account.accountId)
@@ -214,7 +239,7 @@ async function refresh() {
       item.tooltip = buildTooltip(value, plan, periods, account.name, account.accountId)
       item.show()
       checkThreshold(account, used)
-      log(`  ${account.name}(${account.accountId}) [${account.source}] 已用 ${fmtPct(used)}`)
+      log(`  ${account.name}(${account.accountId}) 已用 ${fmtPct(used)}`)
     } catch (e) {
       item.text = `$(warning) ${shortName(account.name)} 异常`
       item.tooltip = `**查询失败**\n\n${String(e.message || e)}`
@@ -235,7 +260,8 @@ async function refresh() {
 function startLoginProcess(home) {
   return new Promise((resolve, reject) => {
     const args = ['auth', 'login', '--no-browser', '--format', 'json']
-    const child = cp.spawn(arkcliBin(), args, { env: buildEnv(home), windowsHide: true })
+    const bin = resolveArkcli()
+    const child = cp.spawn(bin, args, { env: buildEnv(home), windowsHide: true, shell: useShell(bin) })
     let stderr = ''
     let url = ''
     child.stderr.on('data', (chunk) => {
@@ -245,7 +271,7 @@ function startLoginProcess(home) {
     })
     child.on('error', reject)
     loginTimer = setTimeout(() => {
-      try { child.kill() } catch (e) { /* 忽略 */ }
+      killProcess(child)
       reject(new Error('登录超时（5 分钟未完成授权）'))
     }, LOGIN_TIMEOUT_MS)
     // 进程退出意味着本地回调收到授权、登录完成（或失败）
@@ -282,7 +308,7 @@ async function cmdLogin() {
 
 function cmdCancelLogin() {
   if (loginTimer) clearTimeout(loginTimer)
-  if (loginProcess) { try { loginProcess.kill() } catch (e) { /* 忽略 */ } loginProcess = null }
+  if (loginProcess) { killProcess(loginProcess); loginProcess = null }
   if (panel) panel.webview.postMessage({ type: 'loginCancelled' })
 }
 
@@ -302,10 +328,6 @@ async function cmdLogout(accountId) {
   const { accounts } = await listAccounts()
   const target = accounts.find((a) => a.accountId === accountId)
   if (!target) { vscode.window.showWarningMessage('未找到该账号'); return }
-  if (target.source !== 'plugin') {
-    vscode.window.showWarningMessage('该账号由 DSH 管理，请在 DSH 中退出登录')
-    return
-  }
   const pick = await vscode.window.showWarningMessage(`确认退出账号 ${target.name}（${target.accountId}）？`, { modal: true }, '退出登录')
   if (pick !== '退出登录') return
   try {
@@ -351,7 +373,7 @@ async function postAccountList(accounts, failures) {
   if (!panel) return
   panel.webview.postMessage({
     type: 'accountList',
-    accounts: accounts.map((a) => ({ accountId: a.accountId, name: a.name, source: a.source })),
+    accounts: accounts.map((a) => ({ accountId: a.accountId, name: a.name })),
     failures: failures || [],
   })
 }
@@ -369,7 +391,6 @@ function webviewHtml(webview) {
   .card { border: 1px solid var(--vscode-panel-border); border-radius: 8px; padding: 12px 14px; margin-bottom: 10px; display: flex; align-items: center; justify-content: space-between; }
   .meta .name { font-weight: 600; font-size: 14px; }
   .meta .id { color: var(--vscode-descriptionForeground); margin-top: 3px; font-size: 12px; }
-  .badge { font-size: 11px; padding: 1px 7px; border-radius: 9px; margin-left: 8px; border: 1px solid var(--vscode-panel-border); color: var(--vscode-descriptionForeground); }
   button { background: var(--vscode-button-background); color: var(--vscode-button-foreground); border: none; border-radius: 5px; padding: 6px 14px; cursor: pointer; font-size: 13px; }
   button.secondary { background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); }
   button:hover { opacity: .9; }
@@ -389,7 +410,7 @@ function webviewHtml(webview) {
   <div class="login-box">
     <div id="loginIdle">
       <div style="font-weight:600;margin-bottom:6px;">添加账号</div>
-      <div class="muted" style="margin-bottom:10px;">通过火山引擎 SSO 授权登录，凭据保存在本插件独立目录，与 DSH 互不影响。</div>
+      <div class="muted" style="margin-bottom:10px;">通过火山引擎 SSO 授权登录，凭据保存在本扩展的独立目录中，各账号相互隔离。</div>
       <button id="btnLogin">登录新账号</button>
     </div>
     <div id="loginBusy" style="display:none;">
@@ -426,10 +447,9 @@ function webviewHtml(webview) {
     const el = $('list')
     if (!accounts.length) { el.innerHTML = '<div class="muted">尚未登录任何账号，点击下方按钮添加。</div>'; return }
     el.innerHTML = accounts.map(a =>
-      '<div class="card"><div class="meta"><div class="name">' + escapeHtml(a.name) +
-      '<span class="badge">' + (a.source === 'plugin' ? '插件' : 'DSH') + '</span></div>' +
+      '<div class="card"><div class="meta"><div class="name">' + escapeHtml(a.name) + '</div>' +
       '<div class="id">账号 ID：' + escapeHtml(a.accountId) + '</div></div>' +
-      (a.source === 'plugin' ? '<button class="secondary" data-logout="' + escapeHtml(a.accountId) + '">退出</button>' : '') +
+      '<button class="secondary" data-logout="' + escapeHtml(a.accountId) + '">退出</button>' +
       '</div>').join('')
     el.querySelectorAll('button[data-logout]').forEach(b => b.onclick = () => vscode.postMessage({ type: 'logout', accountId: b.dataset.logout }))
   }
@@ -452,6 +472,7 @@ function startTimer() {
 
 function activate(context) {
   contextRef = context
+  migrateLegacyAccounts()
   context.subscriptions.push(
     vscode.commands.registerCommand('traeArkUsage.manageAccounts', () => ensurePanel()),
     vscode.commands.registerCommand('traeArkUsage.login', cmdLogin),
@@ -466,7 +487,7 @@ function activate(context) {
 function deactivate() {
   if (refreshTimer) clearInterval(refreshTimer)
   if (loginTimer) clearTimeout(loginTimer)
-  if (loginProcess) { try { loginProcess.kill() } catch (e) { /* 忽略 */ } }
+  if (loginProcess) killProcess(loginProcess)
   for (const item of statusItems.values()) item.dispose()
   statusItems.clear()
   if (output) { output.dispose(); output = undefined }

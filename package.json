@@ -2,7 +2,7 @@
   "name": "trae-ark-usage",
   "displayName": "Ark Coding Plan 用量",
   "description": "多账号管理火山方舟 Coding Plan 用量：支持 SSO 登录、账号切换与状态栏额度展示",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "publisher": "ajgeg",
   "license": "MIT",
   "icon": "icon.png",
@@ -64,7 +64,7 @@
         "traeArkUsage.arkcliPath": {
           "type": "string",
           "default": "",
-          "description": "arkcli 可执行文件路径。留空则自动查找 DeepSeek Harness（DSH）内置版本或 PATH 中的 arkcli。"
+          "description": "arkcli 可执行文件路径。留空则使用系统 PATH 中的 arkcli；若命令不在 PATH，请在此填写完整路径。"
         },
         "traeArkUsage.product": {
           "type": "string",

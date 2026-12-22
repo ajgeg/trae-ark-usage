@@ -64,6 +64,24 @@ function useShell(bin) {
   return isWin && /\.(cmd|bat)$/i.test(bin)
 }
 
+/** 兼容 arkcli 的字符串错误、{ code, message } 以及 Error */
+function errorText(value) {
+  if (!value) return ''
+  if (typeof value === 'string') return value.trim()
+  if (value instanceof Error) return errorText(value.message)
+  if (typeof value === 'object') {
+    const message = errorText(value.error) || errorText(value.message) || errorText(value.errmsg) || errorText(value.error_description)
+    const code = value.code === undefined || value.code === null ? '' : String(value.code)
+    if (message) return code && !message.includes(code) ? `${code}: ${message}` : message
+    if (code) return code
+  }
+  return String(value).trim()
+}
+
+function isAuthError(message) {
+  return /CredentialInvalid|InvalidCredential|InvalidToken|TokenExpired|ExpiredToken|Unauthorized|AuthenticationRequired|invalid_grant|\b401\b|未登录|未授权|登录已失效|凭据(?:已)?失效|认证失败/i.test(message)
+}
+
 /** 结束子进程：Windows 经 shell 启动时存在 cmd 包装层，需 /T 连带进程树一起终止 */
 function killProcess(child) {
   if (!child) return
@@ -104,12 +122,12 @@ function execArk(args, home, extra = {}) {
           try {
             const value = JSON.parse(text.slice(start))
             if (value && value.ok === false) {
-              reject(new Error((value.error && value.error.message) || 'arkcli 返回失败')); return
+              reject(new Error(errorText(value.error) || errorText(value.message) || 'arkcli 返回失败')); return
             }
             resolve(value); return
           } catch (e) { /* 落到错误分支 */ }
         }
-        reject(new Error((stderr && stderr.trim()) || (error && error.message) || 'arkcli 无有效输出'))
+        reject(new Error(errorText(stderr) || errorText(error) || 'arkcli 无有效输出'))
       },
     )
   })
@@ -121,6 +139,15 @@ function managedHomes() {
   let dirs
   try { dirs = fs.readdirSync(root, { withFileTypes: true }) } catch (e) { return [] }
   return dirs.filter((d) => d.isDirectory()).map((d) => path.join(root, d.name))
+}
+
+/** 只允许操作 accounts 根下的直接子目录，homeName 来自 webview 消息也不可越界 */
+function resolveManagedHome(homeName) {
+  const root = path.resolve(managedRoot())
+  const home = path.resolve(root, String(homeName || ''))
+  const homes = managedHomes().map((dir) => path.resolve(dir))
+  if (path.dirname(home) !== root || !homes.includes(home)) return null
+  return home
 }
 
 /**
@@ -228,23 +255,33 @@ async function refresh() {
     }
     try {
       const value = await usage(account.home)
+      const requestError = errorText(value && value.error)
+      if (requestError) throw new Error(requestError)
       const plan = pickItem(value)
+      const planError = errorText(plan && plan.error)
+      if (planError) throw new Error(planError)
       const periods = (plan && Array.isArray(plan.periods)) ? plan.periods : []
       const session = periods.find((p) => p.label === 'session') || periods[0]
+      if (!plan) throw new Error('返回结果中没有 Coding Plan 订阅信息')
+      if (plan.subscribed === false) throw new Error('该账号未订阅 Coding Plan')
       if (!session) throw new Error('返回结果里没有额度窗口')
       const used = clamp(session.percent)
       const shown = cfg().get('showRemaining', false) ? 100 - used : used
       item.text = multi ? `$(graph) ${shortName(account.name)} ${fmtPct(shown)}` : `$(graph) Ark ${WINDOW_LABELS[session.label] || session.label} ${fmtPct(shown)}`
       item.color = used >= 90 ? new vscode.ThemeColor('statusBarItem.errorBackground') : used >= 60 ? new vscode.ThemeColor('statusBarItem.warningBackground') : undefined
+      item.command = 'traeArkUsage.refresh'
       item.tooltip = buildTooltip(value, plan, periods, account.name, account.accountId)
       item.show()
       checkThreshold(account, used)
       log(`  ${account.name}(${account.accountId}) 已用 ${fmtPct(used)}`)
     } catch (e) {
-      item.text = `$(warning) ${shortName(account.name)} 异常`
-      item.tooltip = `**查询失败**\n\n${String(e.message || e)}`
+      const message = errorText(e) || '未知错误'
+      const authRequired = isAuthError(message)
+      item.text = `$(warning) ${shortName(account.name)} ${authRequired ? '需重新登录' : '异常'}`
+      item.tooltip = `**查询失败**\n\n${message}\n\n${authRequired ? '登录状态已失效，点击此条目打开账号管理并重新登录。' : '点击此条目刷新重试；详细原因见 Ark Usage 输出。'}`
+      item.command = authRequired ? 'traeArkUsage.manageAccounts' : 'traeArkUsage.refresh'
       item.show()
-      log(`  ${account.name}(${account.accountId}) 查询失败：${String(e.message || e)}`)
+      log(`  ${account.name}(${account.accountId}) 查询失败：${message}`)
     }
   }))
 
@@ -291,19 +328,37 @@ function startLoginProcess(home) {
   })
 }
 
-async function cmdLogin() {
-  const home = path.join(managedRoot(), `acct-${Date.now().toString(36)}`)
+async function beginLogin(home) {
+  if (loginProcess) {
+    vscode.window.showWarningMessage('已有登录流程正在进行，请先完成或取消')
+    return
+  }
   fs.mkdirSync(home, { recursive: true })
   lastLoginHome = home
   ensurePanel()
   panel.webview.postMessage({ type: 'loginStarting' })
   try {
     const { url } = await startLoginProcess(home)
+    if (!url) return
     panel.webview.postMessage({ type: 'loginUrl', url })
     vscode.env.openExternal(vscode.Uri.parse(url))
   } catch (e) {
-    panel.webview.postMessage({ type: 'loginFailed', error: String(e.message || e) })
+    panel.webview.postMessage({ type: 'loginFailed', error: errorText(e) || '登录失败' })
   }
+}
+
+function cmdLogin() {
+  const home = path.join(managedRoot(), `acct-${Date.now().toString(36)}`)
+  return beginLogin(home)
+}
+
+function cmdRelogin(homeName) {
+  const home = resolveManagedHome(homeName)
+  if (!home) {
+    vscode.window.showWarningMessage('未找到该账号配置，请刷新账号列表后重试')
+    return
+  }
+  return beginLogin(home)
 }
 
 function cmdCancelLogin() {
@@ -358,6 +413,8 @@ async function handleWebviewMessage(msg) {
     postAccountList(accounts, failures)
   } else if (msg.type === 'login') {
     cmdLogin()
+  } else if (msg.type === 'relogin') {
+    return cmdRelogin(msg.homeName)
   } else if (msg.type === 'cancelLogin') {
     cmdCancelLogin()
   } else if (msg.type === 'submitCode') {
@@ -373,8 +430,8 @@ async function postAccountList(accounts, failures) {
   if (!panel) return
   panel.webview.postMessage({
     type: 'accountList',
-    accounts: accounts.map((a) => ({ accountId: a.accountId, name: a.name })),
-    failures: failures || [],
+    accounts: accounts.map((a) => ({ accountId: a.accountId, name: a.name, homeName: path.basename(a.home) })),
+    failures: (failures || []).map((f) => ({ homeName: path.basename(f.home), error: errorText(f.error) })),
   })
 }
 
@@ -389,8 +446,11 @@ function webviewHtml(webview) {
   body { font-family: var(--vscode-font-family); color: var(--vscode-foreground); background: var(--vscode-editor-background); padding: 18px; font-size: 13px; }
   h2 { margin: 0 0 14px; font-weight: 600; }
   .card { border: 1px solid var(--vscode-panel-border); border-radius: 8px; padding: 12px 14px; margin-bottom: 10px; display: flex; align-items: center; justify-content: space-between; }
+  .meta { min-width: 0; }
   .meta .name { font-weight: 600; font-size: 14px; }
   .meta .id { color: var(--vscode-descriptionForeground); margin-top: 3px; font-size: 12px; }
+  .meta .err { word-break: break-word; }
+  .actions { display: flex; gap: 8px; flex-shrink: 0; margin-left: 12px; }
   button { background: var(--vscode-button-background); color: var(--vscode-button-foreground); border: none; border-radius: 5px; padding: 6px 14px; cursor: pointer; font-size: 13px; }
   button.secondary { background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); }
   button:hover { opacity: .9; }
@@ -445,12 +505,20 @@ function webviewHtml(webview) {
   function resetLogin(){ $('loginIdle').style.display='block'; $('loginBusy').style.display='none' }
   function renderList(accounts, failures){
     const el = $('list')
-    if (!accounts.length) { el.innerHTML = '<div class="muted">尚未登录任何账号，点击下方按钮添加。</div>'; return }
-    el.innerHTML = accounts.map(a =>
+    const failed = failures || []
+    if (!accounts.length && !failed.length) { el.innerHTML = '<div class="muted">尚未登录任何账号，点击下方按钮添加。</div>'; return }
+    const cards = accounts.map(a =>
       '<div class="card"><div class="meta"><div class="name">' + escapeHtml(a.name) + '</div>' +
       '<div class="id">账号 ID：' + escapeHtml(a.accountId) + '</div></div>' +
-      '<button class="secondary" data-logout="' + escapeHtml(a.accountId) + '">退出</button>' +
-      '</div>').join('')
+      '<div class="actions"><button class="secondary" data-relogin="' + escapeHtml(a.homeName) + '">重新登录</button>' +
+      '<button class="secondary" data-logout="' + escapeHtml(a.accountId) + '">退出</button></div></div>')
+    const failedCards = failed.map(f =>
+      '<div class="card"><div class="meta"><div class="name">账号识别失败</div>' +
+      '<div class="id">配置目录：' + escapeHtml(f.homeName) + '</div>' +
+      (f.error ? '<div class="err">' + escapeHtml(f.error) + '</div>' : '') + '</div>' +
+      '<div class="actions"><button class="secondary" data-relogin="' + escapeHtml(f.homeName) + '">重新登录</button></div></div>')
+    el.innerHTML = cards.concat(failedCards).join('')
+    el.querySelectorAll('button[data-relogin]').forEach(b => b.onclick = () => vscode.postMessage({ type: 'relogin', homeName: b.dataset.relogin }))
     el.querySelectorAll('button[data-logout]').forEach(b => b.onclick = () => vscode.postMessage({ type: 'logout', accountId: b.dataset.logout }))
   }
   function escapeHtml(s){ return String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])) }

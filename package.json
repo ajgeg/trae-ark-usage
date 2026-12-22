@@ -2,7 +2,7 @@
   "name": "trae-ark-usage",
   "displayName": "Ark Coding Plan 用量",
   "description": "多账号管理火山方舟 Coding Plan 用量：支持 SSO 登录、账号切换与状态栏额度展示",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "publisher": "ajgeg",
   "license": "MIT",
   "icon": "icon.png",
@@ -84,7 +84,7 @@
         "traeArkUsage.showRemaining": {
           "type": "boolean",
           "default": false,
-          "description": "状态栏显示剩余百分比。默认显示已用百分比。"
+          "description": "状态栏显示剩余百分比；默认显示已用百分比。"
         },
         "traeArkUsage.alertOnThreshold": {
           "type": "boolean",

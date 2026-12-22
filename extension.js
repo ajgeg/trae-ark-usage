@@ -4,6 +4,7 @@ const fs = require('fs')
 const path = require('path')
 
 const WINDOW_LABELS = { session: '5 小时', weekly: '本周', monthly: '本月' }
+const STATUS_WINDOW_LABELS = { session: '5h', weekly: '本周', monthly: '本月' }
 const PRODUCT = 'coding-plan'
 const LOGIN_TIMEOUT_MS = 5 * 60 * 1000
 const WARN_THRESHOLDS = [60, 90] // 跨阈值触发一次主动告警（百分比）
@@ -189,7 +190,10 @@ async function usage(home) {
 }
 
 const clamp = (n) => Math.max(0, Math.min(100, typeof n === 'number' && Number.isFinite(n) ? n : 0))
-const fmtPct = (v) => (v >= 10 ? `${Math.round(v)}%` : `${Math.round(v) === v ? Math.round(v) : v.toFixed(1)}%`)
+const fmtPct = (v) => {
+  const rounded = Math.round(v * 10) / 10
+  return `${Number.isInteger(rounded) ? rounded : rounded.toFixed(1)}%`
+}
 function fmtReset(iso) {
   if (!iso) return '—'
   const d = new Date(iso)
@@ -200,6 +204,40 @@ function fmtReset(iso) {
 function shortName(name) {
   const t = (name || '账号').trim() || '账号'
   return t.length <= 6 ? t : `${t.slice(0, 6)}…`
+}
+const FOREGROUND_COLOR = 'var(--vscode-foreground)'
+const MUTED_COLOR = 'var(--vscode-descriptionForeground)'
+function usageColor(used) {
+  if (used >= 90) return 'var(--vscode-charts-red)'
+  if (used >= 60) return 'var(--vscode-charts-yellow)'
+  return 'var(--vscode-charts-green)'
+}
+function escapeHtml(value) {
+  const entities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }
+  return String(value ?? '').replace(/[&<>"']/g, (ch) => entities[ch])
+}
+function styledText(text, color) {
+  return `<span style="color:${color};">${escapeHtml(text)}</span>`
+}
+function setStatusLevel(item, level) {
+  if (level === 'error') {
+    item.color = new vscode.ThemeColor('statusBarItem.errorForeground')
+    item.backgroundColor = new vscode.ThemeColor('statusBarItem.errorBackground')
+  } else if (level === 'warning') {
+    item.color = new vscode.ThemeColor('statusBarItem.warningForeground')
+    item.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground')
+  } else {
+    item.color = new vscode.ThemeColor('statusBar.foreground')
+    item.backgroundColor = undefined
+  }
+}
+function formatStatus(account, session, used, multi) {
+  const showRemaining = cfg().get('showRemaining', false)
+  const shown = showRemaining ? 100 - used : used
+  const value = `${showRemaining ? '余' : ''}${fmtPct(shown)}`
+  if (multi) return `$(zap) ${shortName(account.name)} ${value}`
+  const windowLabel = STATUS_WINDOW_LABELS[session.label] || session.label
+  return `$(zap) Ark ${windowLabel} ${value}`
 }
 function pickItem(v) {
   const items = (v && Array.isArray(v.items)) ? v.items : []
@@ -227,14 +265,21 @@ async function listAccounts() {
 function buildTooltip(value, item, periods, name, accountId) {
   const viewer = (value && value.viewer) || {}
   const tip = new vscode.MarkdownString()
-  tip.appendMarkdown(`**火山方舟 ${item && item.product ? item.product : 'Coding Plan'}** · ${name || viewer.user_name || '账号'}`)
-  if (accountId || viewer.account_id) tip.appendMarkdown(`\n\n账号 ID：${accountId || viewer.account_id}`)
-  tip.appendMarkdown('\n\n| 窗口 | 已用 | 剩余 | 重置 |\n| --- | --- | --- | --- |\n')
+  tip.supportHtml = true
+  const displayName = name || viewer.user_name || '账号'
+  const id = accountId || viewer.account_id
+  const product = item && item.product
+  const productLabel = product === 'coding-plan-team' ? 'Coding Plan Team' : product === 'coding-plan' || !product ? 'Coding Plan' : product
+  tip.appendMarkdown(`**火山方舟 ${escapeHtml(productLabel)}**  \n`)
+  tip.appendMarkdown(styledText(displayName, FOREGROUND_COLOR))
+  if (id) tip.appendMarkdown(styledText(` · ${id}`, MUTED_COLOR))
+  tip.appendMarkdown('\n\n| &nbsp;&nbsp;&nbsp;窗口&nbsp;&nbsp;&nbsp; | &nbsp;&nbsp;&nbsp;已用&nbsp;&nbsp;&nbsp; | &nbsp;&nbsp;&nbsp;重置&nbsp;&nbsp;&nbsp; |\n| :---: | :---: | :---: |\n')
   for (const p of periods) {
     const used = clamp(p.percent)
-    tip.appendMarkdown(`| ${WINDOW_LABELS[p.label] || p.label} | ${fmtPct(used)} | ${fmtPct(100 - used)} | ${fmtReset(p.reset_at)} |\n`)
+    const label = WINDOW_LABELS[p.label] || p.label
+    tip.appendMarkdown(`| &nbsp;&nbsp;&nbsp;${styledText(label, FOREGROUND_COLOR)}&nbsp;&nbsp;&nbsp; | &nbsp;&nbsp;&nbsp;${styledText(fmtPct(used), usageColor(used))}&nbsp;&nbsp;&nbsp; | &nbsp;&nbsp;&nbsp;${styledText(fmtReset(p.reset_at), MUTED_COLOR)}&nbsp;&nbsp;&nbsp; |\n`)
   }
-  tip.appendMarkdown('\n\n点击刷新 · 右键管理账号')
+  tip.appendMarkdown(`\n${styledText('点击刷新 · 账号管理：命令面板执行“Ark: 管理账号（登录/退出）”', MUTED_COLOR)}`)
   return tip
 }
 
@@ -249,7 +294,7 @@ async function refresh() {
     active.add(account.accountId)
     let item = statusItems.get(account.accountId)
     if (!item) {
-      item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100)
+      item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 1000)
       item.command = 'traeArkUsage.refresh'
       statusItems.set(account.accountId, item)
     }
@@ -266,9 +311,8 @@ async function refresh() {
       if (plan.subscribed === false) throw new Error('该账号未订阅 Coding Plan')
       if (!session) throw new Error('返回结果里没有额度窗口')
       const used = clamp(session.percent)
-      const shown = cfg().get('showRemaining', false) ? 100 - used : used
-      item.text = multi ? `$(graph) ${shortName(account.name)} ${fmtPct(shown)}` : `$(graph) Ark ${WINDOW_LABELS[session.label] || session.label} ${fmtPct(shown)}`
-      item.color = used >= 90 ? new vscode.ThemeColor('statusBarItem.errorBackground') : used >= 60 ? new vscode.ThemeColor('statusBarItem.warningBackground') : undefined
+      item.text = formatStatus(account, session, used, multi)
+      setStatusLevel(item, used >= 90 ? 'error' : used >= 60 ? 'warning' : 'ok')
       item.command = 'traeArkUsage.refresh'
       item.tooltip = buildTooltip(value, plan, periods, account.name, account.accountId)
       item.show()
@@ -278,6 +322,7 @@ async function refresh() {
       const message = errorText(e) || '未知错误'
       const authRequired = isAuthError(message)
       item.text = `$(warning) ${shortName(account.name)} ${authRequired ? '需重新登录' : '异常'}`
+      setStatusLevel(item, authRequired ? 'error' : 'warning')
       item.tooltip = `**查询失败**\n\n${message}\n\n${authRequired ? '登录状态已失效，点击此条目打开账号管理并重新登录。' : '点击此条目刷新重试；详细原因见 Ark Usage 输出。'}`
       item.command = authRequired ? 'traeArkUsage.manageAccounts' : 'traeArkUsage.refresh'
       item.show()

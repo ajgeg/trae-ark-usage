@@ -14,6 +14,7 @@ let panel
 let loginProcess
 let loginTimer
 let lastLoginHome
+let loginPendingCode = false
 const statusItems = new Map() // account_id -> StatusBarItem
 let refreshTimer
 let output
@@ -80,7 +81,46 @@ function errorText(value) {
 }
 
 function isAuthError(message) {
-  return /CredentialInvalid|InvalidCredential|InvalidToken|TokenExpired|ExpiredToken|Unauthorized|AuthenticationRequired|invalid_grant|\b401\b|未登录|未授权|登录已失效|凭据(?:已)?失效|认证失败/i.test(message)
+  return /CredentialInvalid|InvalidCredential|InvalidToken|TokenExpired|ExpiredToken|Unauthorized|AuthenticationRequired|invalid_grant|refresh_token|STS\s*续期|re-?login|not\s+logged\s+in|login\s+required|\b401\b|未登录|未授权|登录已失效|请先登录|凭据(?:已)?失效|认证失败/i.test(message)
+}
+
+/** 去掉终端控制符并脱敏 CLI 错误，保留可读原因 */
+function sanitizeCliMessage(value) {
+  return String(value || '')
+    .replace(/\u001b\[[0-9;]*[A-Za-z]/g, '')
+    .replace(/\r/g, '')
+    .replace(/https?:\/\/[^\s]+/g, '<URL>')
+    .replace(/(["']?(?:code|token|refresh_token|access_token|id_token|secret|password)["']?\s*[:=]\s*["']?)[^\s"',}]+/gi, '$1<REDACTED>')
+    .replace(/[A-Za-z0-9+/=_-]{80,}/g, '<REDACTED>')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 500)
+}
+
+/** 识别原生 SSO 两阶段流程的 authorize_pending，并取出授权 URL */
+function parseAuthorizePending(value) {
+  const text = String(value || '').replace(/\u001b\[[0-9;]*[A-Za-z]/g, '')
+  const start = text.indexOf('{')
+  const end = text.lastIndexOf('}')
+  if (start < 0 || end <= start) return ''
+  try {
+    const parsed = JSON.parse(text.slice(start, end + 1))
+    const findUrl = (node) => {
+      if (!node || typeof node !== 'object') return ''
+      if (node.stage === 'authorize_pending' || node.authorize_url || node.authorizeUrl) {
+        const url = String(node.authorize_url || node.authorizeUrl || '').trim()
+        if (/^https:\/\//.test(url)) return url
+      }
+      for (const key of ['data', 'result']) {
+        const nested = findUrl(node[key])
+        if (nested) return nested
+      }
+      return ''
+    }
+    return findUrl(parsed)
+  } catch (e) {
+    return ''
+  }
 }
 
 /** 结束子进程：Windows 经 shell 启动时存在 cmd 包装层，需 /T 连带进程树一起终止 */
@@ -113,24 +153,42 @@ function buildEnv(home) {
 function execArk(args, home, extra = {}) {
   return new Promise((resolve, reject) => {
     const bin = resolveArkcli()
-    cp.execFile(
-      bin, args,
-      Object.assign({ env: buildEnv(home), timeout: 30000, windowsHide: true, shell: useShell(bin), maxBuffer: 4 * 1024 * 1024 }, extra),
-      (error, stdout, stderr) => {
-        const text = typeof stdout === 'string' ? stdout.trim() : ''
-        const start = text.indexOf('{')
-        if (start >= 0) {
-          try {
-            const value = JSON.parse(text.slice(start))
-            if (value && value.ok === false) {
-              reject(new Error(errorText(value.error) || errorText(value.message) || 'arkcli 返回失败')); return
-            }
-            resolve(value); return
-          } catch (e) { /* 落到错误分支 */ }
-        }
-        reject(new Error(errorText(stderr) || errorText(error) || 'arkcli 无有效输出'))
-      },
-    )
+    const timeoutMs = Number(extra.timeout) > 0 ? Number(extra.timeout) : 30000
+    let timer
+    let settled = false
+    const finish = (fn, value) => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
+      fn(value)
+    }
+    let child
+    try {
+      child = cp.execFile(
+        bin, args,
+        { env: buildEnv(home), timeout: 0, windowsHide: true, shell: useShell(bin), maxBuffer: 4 * 1024 * 1024 },
+        (error, stdout, stderr) => {
+          const text = typeof stdout === 'string' ? stdout.trim() : ''
+          const start = text.indexOf('{')
+          if (start >= 0) {
+            try {
+              const value = JSON.parse(text.slice(start))
+              if (value && value.ok === false) {
+                finish(reject, new Error(errorText(value.error) || errorText(value.message) || 'arkcli 返回失败')); return
+              }
+              finish(resolve, value); return
+            } catch (e) { /* 落到错误分支 */ }
+          }
+          finish(reject, new Error(errorText(stderr) || errorText(error) || 'arkcli 无有效输出'))
+        },
+      )
+    } catch (e) {
+      reject(new Error(errorText(e) || '无法启动 arkcli')); return
+    }
+    timer = setTimeout(() => {
+      finish(reject, new Error(`arkcli 超时（${Math.round(timeoutMs / 1000)} 秒）`))
+      killProcess(child)
+    }, timeoutMs)
   })
 }
 
@@ -337,36 +395,101 @@ async function refresh() {
   if (panel) postAccountList(accounts, failures)
 }
 
-/* ---------------- 登录（no-browser SSO 两阶段） ---------------- */
+/* ---------------- 登录（auto：broker 优先，必要时原生 SSO 授权码） ---------------- */
 
 function startLoginProcess(home) {
   return new Promise((resolve, reject) => {
     const args = ['auth', 'login', '--no-browser', '--format', 'json']
     const bin = resolveArkcli()
-    const child = cp.spawn(bin, args, { env: buildEnv(home), windowsHide: true, shell: useShell(bin) })
+    let child
+    try {
+      child = cp.spawn(bin, args, { env: buildEnv(home), windowsHide: true, shell: useShell(bin) })
+    } catch (e) {
+      reject(new Error(sanitizeCliMessage(errorText(e)) || '无法启动 arkcli 登录进程')); return
+    }
+    let stdout = ''
     let stderr = ''
-    let url = ''
+    let settled = false
+    let advertised = false
+    const settleResolve = (value) => {
+      if (settled) return
+      settled = true
+      resolve(value)
+    }
+    const settleReject = (err) => {
+      if (settled) return
+      settled = true
+      reject(err)
+    }
+    const clearTimer = () => {
+      if (loginTimer) { clearTimeout(loginTimer); loginTimer = null }
+    }
+    const postUrl = (url, allowCode) => {
+      if (panel) panel.webview.postMessage({ type: 'loginUrl', url, allowCode: !!allowCode })
+    }
     child.stderr.on('data', (chunk) => {
       stderr += chunk.toString()
-      const m = stderr.match(/https:\/\/[^\s]+/)
-      if (m && !url) { url = m[0]; resolve({ child, url }) }
+      if (!advertised) {
+        const clean = stderr.replace(/\u001b\[[0-9;]*[A-Za-z]/g, '')
+        const m = clean.match(/https:\/\/[^\s]+/)
+        if (m) {
+          advertised = true
+          settleResolve({ child, url: m[0], allowCode: false })
+        }
+      }
     })
-    child.on('error', reject)
+    child.stdout.on('data', (chunk) => { stdout += chunk.toString() })
+    child.on('error', (err) => {
+      clearTimer()
+      if (loginProcess === child) loginProcess = null
+      loginPendingCode = false
+      const msg = sanitizeCliMessage(errorText(err)) || '无法启动 arkcli 登录进程'
+      log(`登录失败：${msg}`)
+      if (!settled) settleReject(new Error(msg))
+      else if (panel) panel.webview.postMessage({ type: 'loginFailed', error: msg })
+    })
     loginTimer = setTimeout(() => {
+      if (loginProcess !== child) return
+      clearTimer()
+      loginProcess = null
+      loginPendingCode = false
       killProcess(child)
-      reject(new Error('登录超时（5 分钟未完成授权）'))
+      const msg = '登录超时（5 分钟未完成授权）'
+      log(msg)
+      if (!settled) settleReject(new Error(msg))
+      else if (panel) panel.webview.postMessage({ type: 'loginFailed', error: msg })
     }, LOGIN_TIMEOUT_MS)
-    // 进程退出意味着本地回调收到授权、登录完成（或失败）
-    child.on('exit', (code) => {
-      clearTimeout(loginTimer)
-      if (code === 0 && loginProcess === child) {
+    child.on('close', (code) => {
+      clearTimer()
+      const pendingUrl = parseAuthorizePending(stdout) || parseAuthorizePending(stderr)
+      if (pendingUrl && loginProcess === child) {
+        loginPendingCode = true
         loginProcess = null
+        log('登录回退到原生 SSO：等待浏览器授权后粘贴授权码')
+        if (!settled) {
+          settleResolve({ child, url: pendingUrl, allowCode: true })
+        } else {
+          postUrl(pendingUrl, true)
+        }
+        return
+      }
+      if (loginProcess !== child) {
+        if (!settled) settleResolve({ child, url: '', allowCode: false })
+        return
+      }
+      loginProcess = null
+      loginPendingCode = false
+      if (code === 0) {
+        if (!settled) settleResolve({ child, url: '', allowCode: false })
         if (panel) panel.webview.postMessage({ type: 'loginDone' })
         vscode.window.showInformationMessage('Ark 账号登录成功')
         refresh()
-      } else if (loginProcess === child) {
-        loginProcess = null
-        if (panel) panel.webview.postMessage({ type: 'loginFailed', error: `登录进程退出（code ${code}）` })
+      } else {
+        const detail = sanitizeCliMessage(stderr) || sanitizeCliMessage(stdout) || `登录进程退出（code ${code}）`
+        const msg = `登录失败：${detail}`
+        log(msg)
+        if (!settled) settleReject(new Error(msg))
+        else if (panel) panel.webview.postMessage({ type: 'loginFailed', error: msg })
       }
     })
     loginProcess = child
@@ -374,21 +497,24 @@ function startLoginProcess(home) {
 }
 
 async function beginLogin(home) {
-  if (loginProcess) {
+  if (loginProcess || loginPendingCode) {
     vscode.window.showWarningMessage('已有登录流程正在进行，请先完成或取消')
     return
   }
   fs.mkdirSync(home, { recursive: true })
   lastLoginHome = home
+  loginPendingCode = false
   ensurePanel()
   panel.webview.postMessage({ type: 'loginStarting' })
   try {
-    const { url } = await startLoginProcess(home)
+    const { url, allowCode } = await startLoginProcess(home)
     if (!url) return
-    panel.webview.postMessage({ type: 'loginUrl', url })
+    if (panel) panel.webview.postMessage({ type: 'loginUrl', url, allowCode: !!allowCode })
     vscode.env.openExternal(vscode.Uri.parse(url))
   } catch (e) {
-    panel.webview.postMessage({ type: 'loginFailed', error: errorText(e) || '登录失败' })
+    const msg = sanitizeCliMessage(errorText(e)) || '登录失败'
+    if (panel) panel.webview.postMessage({ type: 'loginFailed', error: msg })
+    log(`登录失败：${msg}`)
   }
 }
 
@@ -407,20 +533,34 @@ function cmdRelogin(homeName) {
 }
 
 function cmdCancelLogin() {
-  if (loginTimer) clearTimeout(loginTimer)
+  if (loginTimer) { clearTimeout(loginTimer); loginTimer = null }
   if (loginProcess) { killProcess(loginProcess); loginProcess = null }
+  loginPendingCode = false
   if (panel) panel.webview.postMessage({ type: 'loginCancelled' })
 }
 
-/** 跨设备 code 兜底：另起进程喂回授权码 */
+/** 原生 SSO 第二阶段：仅当 CLI 返回 authorize_pending 后喂回授权码 */
 async function submitCode(home, code) {
+  if (loginProcess) {
+    const msg = '当前正在等待浏览器授权，请直接完成浏览器授权，无需粘贴授权码'
+    if (panel) panel.webview.postMessage({ type: 'loginFailed', error: msg })
+    return
+  }
+  if (!loginPendingCode) {
+    const msg = '当前没有待提交的授权码，请先重新发起登录'
+    if (panel) panel.webview.postMessage({ type: 'loginFailed', error: msg })
+    return
+  }
   try {
     await execArk(['auth', 'login', '--no-browser', '--code', code, '--format', 'json'], home, { timeout: 60000 })
+    loginPendingCode = false
     if (panel) panel.webview.postMessage({ type: 'loginDone' })
     vscode.window.showInformationMessage('Ark 账号登录成功')
     refresh()
   } catch (e) {
-    if (panel) panel.webview.postMessage({ type: 'loginFailed', error: String(e.message || e) })
+    const msg = sanitizeCliMessage(errorText(e)) || '授权码提交失败'
+    log(`登录失败：${msg}`)
+    if (panel) panel.webview.postMessage({ type: 'loginFailed', error: msg })
   }
 }
 
@@ -522,10 +662,14 @@ function webviewHtml(webview) {
       <div style="font-weight:600;"><span class="spin">⟳</span> 等待浏览器授权…</div>
       <div class="muted" style="margin:8px 0;">浏览器应已自动打开；若未打开，请点击下方链接手动访问：</div>
       <a id="loginUrl" href="#"></a>
-      <div class="muted" style="margin-top:12px;">跨设备授权？把浏览器显示的 base64 授权码粘贴到这里：</div>
-      <input id="codeInput" placeholder="粘贴授权码（可选）"/>
+      <div id="codeArea" style="display:none;">
+        <div class="muted" style="margin-top:12px;">请完成浏览器授权，并把页面显示的 base64 授权码粘贴到这里：</div>
+        <input id="codeInput" placeholder="粘贴授权码"/>
+        <div class="row">
+          <button id="btnCode" class="secondary">提交授权码</button>
+        </div>
+      </div>
       <div class="row">
-        <button id="btnCode" class="secondary">提交授权码</button>
         <button id="btnCancel" class="secondary">取消登录</button>
       </div>
       <div id="loginErr" class="err" style="display:none;"></div>
@@ -541,13 +685,30 @@ function webviewHtml(webview) {
   window.addEventListener('message', (ev) => {
     const m = ev.data
     if (m.type === 'accountList') renderList(m.accounts, m.failures)
-    else if (m.type === 'loginStarting') { $('loginIdle').style.display = 'none'; $('loginBusy').style.display = 'block'; $('loginErr').style.display = 'none'; $('codeInput').value = '' }
-    else if (m.type === 'loginUrl') { $('loginUrl').href = m.url; $('loginUrl').textContent = m.url }
+    else if (m.type === 'loginStarting') {
+      $('loginIdle').style.display = 'none'
+      $('loginBusy').style.display = 'block'
+      $('loginErr').style.display = 'none'
+      $('codeArea').style.display = 'none'
+      $('codeInput').value = ''
+      $('loginUrl').href = '#'
+      $('loginUrl').textContent = ''
+    }
+    else if (m.type === 'loginUrl') {
+      $('loginUrl').href = m.url
+      $('loginUrl').textContent = m.url
+      $('codeArea').style.display = m.allowCode ? 'block' : 'none'
+    }
     else if (m.type === 'loginDone') { resetLogin(); vscode.postMessage({ type: 'refreshList' }) }
     else if (m.type === 'loginCancelled') { resetLogin() }
     else if (m.type === 'loginFailed') { $('loginErr').textContent = m.error || '登录失败'; $('loginErr').style.display = 'block' }
   })
-  function resetLogin(){ $('loginIdle').style.display='block'; $('loginBusy').style.display='none' }
+  function resetLogin(){
+    $('loginIdle').style.display='block'
+    $('loginBusy').style.display='none'
+    $('codeArea').style.display='none'
+    $('codeInput').value=''
+  }
   function renderList(accounts, failures){
     const el = $('list')
     const failed = failures || []
@@ -599,8 +760,9 @@ function activate(context) {
 
 function deactivate() {
   if (refreshTimer) clearInterval(refreshTimer)
-  if (loginTimer) clearTimeout(loginTimer)
-  if (loginProcess) killProcess(loginProcess)
+  if (loginTimer) { clearTimeout(loginTimer); loginTimer = null }
+  if (loginProcess) { killProcess(loginProcess); loginProcess = null }
+  loginPendingCode = false
   for (const item of statusItems.values()) item.dispose()
   statusItems.clear()
   if (output) { output.dispose(); output = undefined }

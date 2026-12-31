@@ -6,9 +6,9 @@
 
 - **多账号管理**：每个火山账号使用独立的 arkcli 配置根，凭据物理隔离，互不污染
 - **SSO 登录与重新授权**：基于官方 `arkcli auth login --no-browser`，自动打开浏览器并等待授权回调；当 arkcli 回退到原生 SSO 两阶段流程时，面板会显示跨设备授权码输入入口。凭据失效时可在账号面板对原配置目录重新登录，无需先退出再添加账号
-- **按真实账号去重**：通过 `arkcli auth whoami` 返回的 `account_id` 聚合，同一身份的多份登录目录只显示一个条目，避免重复账号
+- **按真实账号去重**：直接复用 `usage plan` 返回的 `viewer.account_id` 聚合，同一身份的多份登录目录只显示一个条目；仅在身份缺失或打开账号管理时调用 `auth whoami`，减少高频刷新的子进程数量
 - **醒目状态栏**：仅显示账号或当前窗口名称及用量百分比；正常状态使用主题前景色，已用 ≥ 60% 显示黄底、≥ 90% 显示红底。悬停面板以三列宽间距表格展示 5 小时 / 本周 / 本月的已用与重置时间，已用百分比按阈值着色，次要信息使用弱化主题色
-- **阈值告警**：跨过 60% / 90% 时弹出一次性通知；查询失败时直接展示 arkcli 返回的具体错误，认证失效会标记为“需重新登录”并使用红底提示
+- **阈值告警**：跨过 60% / 90% 时弹出一次性通知；网络超时会自动重试一次，仍失败时保留上次成功百分比并标记“更新延迟”，认证失效才标记为“需重新登录”并使用红底提示
 - **零密钥存储**：扩展本身不读取、不保存任何 AccessKey / Secret / Token，所有凭据由 arkcli 管理，扩展只负责进程编排
 
 ## 环境要求
@@ -89,8 +89,8 @@ npm install -g @volcengine/ark-cli
   - Windows 下仅注入 `USERPROFILE` 并移除 `HOME`
   - 类 Unix 下注入 `HOME`
 - 登录调用 `arkcli auth login --no-browser`：默认优先 broker 流程，从输出中解析 SSO URL，浏览器授权完成后进程退出码为 0 即判定成功；若 CLI 返回 `authorize_pending`，说明回退到原生 SSO 两阶段流程，面板会展示授权码输入并调用 `--no-browser --code` 完成登录
-- 用量查询调用 `arkcli usage plan --product coding-plan --format json`
-- 身份识别调用 `arkcli auth whoami --format json`，以 `account_id` 作为账号唯一标识
+- 用量查询调用 `arkcli usage plan --product coding-plan --format json`；显式指定产品可跳过订阅发现，返回的 `viewer` 同时用于账号去重和名称展示。网络类错误在 2 秒后重试一次，认证、套餐和参数错误不重试
+- 身份缓存保存在 `globalStorage/identity-cache/`；仅当 usage 未返回身份、打开账号管理或退出账号时调用 `arkcli auth whoami --format json`。该缓存只保存账号 ID 和名称，不保存令牌
 
 > 注意：arkcli 的 `--profile` 是同一身份下的资源档（如 coding-plan / 平台按量），并非多账号。不同火山账号必须使用独立配置根，本扩展据此设计。
 

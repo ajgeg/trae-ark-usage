@@ -16,7 +16,9 @@ let loginTimer
 let lastLoginHome
 let loginPendingCode = false
 const statusItems = new Map() // account_id -> StatusBarItem
+const lastUsage = new Map() // home -> 最近一次成功用量，供瞬时网络失败时保留
 let refreshTimer
+let refreshPromise
 let output
 const alertLevel = new Map() // account_id -> 已告警的最高阈值档位，回落再升才重复
 
@@ -236,15 +238,56 @@ function migrateLegacyAccounts() {
   if (migrated) log(`已从旧版存储迁移 ${migrated} 个账号配置根`)
 }
 
+function identityCacheFile(home) {
+  return path.join(contextRef.globalStorageUri.fsPath, 'identity-cache', `${path.basename(home)}.json`)
+}
+
+function readIdentityCache(home) {
+  try {
+    const v = JSON.parse(fs.readFileSync(identityCacheFile(home), 'utf8'))
+    const accountId = String(v.accountId || '').trim()
+    if (!accountId) return null
+    return { accountId, name: String(v.name || accountId).trim() || accountId, home }
+  } catch (e) { return null }
+}
+
+function writeIdentityCache(home, account) {
+  try {
+    const file = identityCacheFile(home)
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, JSON.stringify({ accountId: account.accountId, name: account.name }, null, 2), 'utf8')
+  } catch (e) { /* 缓存仅用于失败时保留身份，写入失败不影响查询 */ }
+}
+
 async function whoami(home) {
   const v = await execArk(['auth', 'whoami', '--format', 'json'], home)
   const accountId = String(v.account_id || v.user_id || '').trim()
   if (!accountId) throw new Error('whoami 未返回账号标识')
-  return { accountId, name: String(v.name || v.user_name || '').trim() }
+  const account = { accountId, name: String(v.name || v.user_name || '').trim(), home }
+  writeIdentityCache(home, account)
+  return account
 }
 
 async function usage(home) {
   return execArk(['usage', 'plan', '--product', PRODUCT, '--format', 'json'], home)
+}
+
+function isTransientError(message) {
+  return /context deadline exceeded|Client\.Timeout|awaiting headers|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|socket hang up|network error|connection reset|arkcli 超时|超时/i.test(message)
+}
+
+/** usage 没有官方重试参数，仅对网络/超时类错误重试一次；认证和套餐错误不重试 */
+async function usageWithRetry(home) {
+  try {
+    return await usage(home)
+  } catch (e) {
+    const message = errorText(e)
+    if (!isTransientError(message)) throw e
+    const cached = readIdentityCache(home)
+    log(`  ${cached ? cached.name : path.basename(home)} 查询瞬时失败，2 秒后重试：${message}`)
+    await new Promise((resolve) => setTimeout(resolve, 2000))
+    return usage(home)
+  }
 }
 
 const clamp = (n) => Math.max(0, Math.min(100, typeof n === 'number' && Number.isFinite(n) ? n : 0))
@@ -341,58 +384,144 @@ function buildTooltip(value, item, periods, name, accountId) {
   return tip
 }
 
-async function refresh() {
-  const { accounts, failures } = await listAccounts()
-  const multi = accounts.length > 1
-  const active = new Set()
-  log(`刷新开始：识别到 ${accounts.length} 个账号${failures.length ? `，${failures.length} 个目录解析失败` : ''}`)
-  failures.forEach((f) => log(`  目录解析失败 ${f.home}：${f.error}`))
+function accountFromUsage(value, home) {
+  const viewer = (value && value.viewer) || {}
+  const cached = readIdentityCache(home)
+  const accountId = String(viewer.account_id || (cached && cached.accountId) || '').trim()
+  if (!accountId) return null
+  const name = String(viewer.user_name || viewer.name || (cached && cached.name) || accountId).trim()
+  return { accountId, name, home }
+}
 
-  await Promise.all(accounts.map(async (account) => {
-    active.add(account.accountId)
-    let item = statusItems.get(account.accountId)
+/** 每个配置目录只调用一次 usage；账号身份直接复用 viewer，不再额外调用 whoami */
+async function queryAccountUsage(home) {
+  let value
+  try {
+    value = await usageWithRetry(home)
+  } catch (e) {
+    return { home, account: readIdentityCache(home), error: errorText(e) || '未知错误' }
+  }
+
+  try {
+    const requestError = errorText(value && value.error)
+    if (requestError) throw new Error(requestError)
+    const plan = pickItem(value)
+    const planError = errorText(plan && plan.error)
+    if (planError) throw new Error(planError)
+    const periods = (plan && Array.isArray(plan.periods)) ? plan.periods : []
+    const session = periods.find((p) => p.label === 'session') || periods[0]
+    if (!plan) throw new Error('返回结果中没有 Coding Plan 订阅信息')
+    if (plan.subscribed === false) throw new Error('该账号未订阅 Coding Plan')
+    if (!session) throw new Error('返回结果里没有额度窗口')
+
+    let account = accountFromUsage(value, home)
+    if (!account) account = await whoami(home)
+    writeIdentityCache(home, account)
+    return { home, account, value, plan, periods, session }
+  } catch (e) {
+    return { home, account: readIdentityCache(home), error: errorText(e) || '未知错误' }
+  }
+}
+
+async function refreshAll() {
+  const homes = managedHomes()
+  const multi = homes.length > 1
+  const active = new Set()
+  const results = await Promise.all(homes.map(queryAccountUsage))
+  const successByAccount = new Map()
+  for (const r of results) {
+    if (r.account && !r.error && !successByAccount.has(r.account.accountId)) {
+      successByAccount.set(r.account.accountId, r)
+    }
+  }
+  const accounts = Array.from(successByAccount.values(), (r) => r.account)
+  const successIds = new Set(accounts.map((a) => a.accountId))
+  const failures = []
+  const failedIds = new Set()
+
+  log(`刷新开始：查询 ${homes.length} 个配置目录，成功 ${accounts.length} 个账号`)
+
+  const ensureItem = (accountId) => {
+    let item = statusItems.get(accountId)
     if (!item) {
       item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 1000)
-      item.command = 'traeArkUsage.refresh'
-      statusItems.set(account.accountId, item)
+      statusItems.set(accountId, item)
     }
-    try {
-      const value = await usage(account.home)
-      const requestError = errorText(value && value.error)
-      if (requestError) throw new Error(requestError)
-      const plan = pickItem(value)
-      const planError = errorText(plan && plan.error)
-      if (planError) throw new Error(planError)
-      const periods = (plan && Array.isArray(plan.periods)) ? plan.periods : []
-      const session = periods.find((p) => p.label === 'session') || periods[0]
-      if (!plan) throw new Error('返回结果中没有 Coding Plan 订阅信息')
-      if (plan.subscribed === false) throw new Error('该账号未订阅 Coding Plan')
-      if (!session) throw new Error('返回结果里没有额度窗口')
-      const used = clamp(session.percent)
-      item.text = formatStatus(account, session, used, multi)
-      setStatusLevel(item, used >= 90 ? 'error' : used >= 60 ? 'warning' : 'ok')
-      item.command = 'traeArkUsage.refresh'
-      item.tooltip = buildTooltip(value, plan, periods, account.name, account.accountId)
+    return item
+  }
+
+  for (const r of successByAccount.values()) {
+    const account = r.account
+    active.add(account.accountId)
+    const item = ensureItem(account.accountId)
+    const used = clamp(r.session.percent)
+    item.text = formatStatus(account, r.session, used, multi)
+    setStatusLevel(item, used >= 90 ? 'error' : used >= 60 ? 'warning' : 'ok')
+    item.command = 'traeArkUsage.refresh'
+    item.tooltip = buildTooltip(r.value, r.plan, r.periods, account.name, account.accountId)
+    item.show()
+    lastUsage.set(account.home, { value: r.value, plan: r.plan, periods: r.periods, session: r.session, used, at: Date.now() })
+    checkThreshold(account, used)
+    log(`  ${account.name}(${account.accountId}) 已用 ${fmtPct(used)}`)
+  }
+
+  for (const r of results) {
+    if (!r.error) continue
+    const account = r.account
+    if (account && (successIds.has(account.accountId) || failedIds.has(account.accountId))) continue
+    if (account) {
+      failedIds.add(account.accountId)
+      active.add(account.accountId)
+      const item = ensureItem(account.accountId)
+      const authRequired = isAuthError(r.error)
+      const previous = lastUsage.get(r.home)
+      const stale = !authRequired && previous && isTransientError(r.error)
+
+      if (stale) {
+        item.text = formatStatus(account, previous.session, previous.used, multi).replace('$(zap)', '$(warning)')
+        setStatusLevel(item, 'warning')
+        const tip = buildTooltip(previous.value, previous.plan, previous.periods, account.name, account.accountId)
+        tip.value = `**更新延迟** · 显示 ${fmtReset(new Date(previous.at).toISOString())} 的上次数据；点击条目立即重试。\n\n${tip.value}`
+        item.tooltip = tip
+        item.command = 'traeArkUsage.refresh'
+      } else {
+        item.text = `$(warning) ${shortName(account.name)} ${authRequired ? '需重新登录' : '异常'}`
+        setStatusLevel(item, authRequired ? 'error' : 'warning')
+        item.tooltip = `**查询失败**\n\n${r.error}\n\n${authRequired ? '登录状态已失效，点击此条目打开账号管理并重新登录。' : '点击此条目刷新重试；详细原因见 Ark Usage 输出。'}`
+        item.command = authRequired ? 'traeArkUsage.manageAccounts' : 'traeArkUsage.refresh'
+        lastUsage.delete(r.home)
+      }
       item.show()
-      checkThreshold(account, used)
-      log(`  ${account.name}(${account.accountId}) 已用 ${fmtPct(used)}`)
-    } catch (e) {
-      const message = errorText(e) || '未知错误'
-      const authRequired = isAuthError(message)
-      item.text = `$(warning) ${shortName(account.name)} ${authRequired ? '需重新登录' : '异常'}`
-      setStatusLevel(item, authRequired ? 'error' : 'warning')
-      item.tooltip = `**查询失败**\n\n${message}\n\n${authRequired ? '登录状态已失效，点击此条目打开账号管理并重新登录。' : '点击此条目刷新重试；详细原因见 Ark Usage 输出。'}`
-      item.command = authRequired ? 'traeArkUsage.manageAccounts' : 'traeArkUsage.refresh'
-      item.show()
-      log(`  ${account.name}(${account.accountId}) 查询失败：${message}`)
     }
-  }))
+    failures.push(r)
+    log(`  ${account ? `${account.name}(${account.accountId})` : path.basename(r.home)} 查询失败：${r.error}`)
+  }
 
   // 清理已登出/消失的账号条目及其告警档位
   for (const [id, item] of statusItems) {
     if (!active.has(id)) { item.dispose(); statusItems.delete(id); alertLevel.delete(id) }
   }
-  if (panel) postAccountList(accounts, failures)
+  const validHomes = new Set(homes)
+  for (const home of lastUsage.keys()) {
+    if (!validHomes.has(home)) lastUsage.delete(home)
+  }
+  if (panel) {
+    const panelAccounts = accounts.slice()
+    const panelIds = new Set(successIds)
+    for (const r of failures) {
+      if (r.account && !panelIds.has(r.account.accountId)) {
+        panelIds.add(r.account.accountId)
+        panelAccounts.push(r.account)
+      }
+    }
+    postAccountList(panelAccounts, failures.filter((r) => !r.account))
+  }
+}
+
+function refresh() {
+  if (refreshPromise) return refreshPromise
+  refreshPromise = refreshAll().finally(() => { refreshPromise = undefined })
+  return refreshPromise
 }
 
 /* ---------------- 登录（auto：broker 优先，必要时原生 SSO 授权码） ---------------- */
